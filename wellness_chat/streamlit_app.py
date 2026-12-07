@@ -1,13 +1,19 @@
+import json
+import logging
 import os
 import re
 import time
-from datetime import datetime, timedelta
+import urllib.parse
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import streamlit as st
 from dotenv import load_dotenv
 from google import genai
+from google.auth.transport.requests import AuthorizedSession
 from google.genai import errors
+from google.oauth2 import service_account
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -108,14 +114,169 @@ CRISIS_SIGNAL = re.compile(
 )
 
 
-def get_api_key() -> str | None:
-    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-    if api_key:
-        return api_key
+SHEETS_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
+SHEETS_HEADERS = [
+    "Timestamp (UTC)",
+    "Session ID",
+    "Support Mode",
+    "User Message",
+    "Assistant Reply",
+    "Crisis Flag",
+]
+_INITIALIZED_SHEETS: set[tuple[str, str]] = set()
+logger = logging.getLogger(__name__)
+
+
+def get_config_value(key: str) -> str | None:
+    value = os.getenv(key)
+    if value:
+        return value
     try:
-        return st.secrets.get("GEMINI_API_KEY") or st.secrets.get("GOOGLE_API_KEY")
+        secret_value = st.secrets.get(key)
+        return str(secret_value) if secret_value is not None else None
     except Exception:
         return None
+
+
+def get_api_key() -> str | None:
+    return get_config_value("GEMINI_API_KEY") or get_config_value("GOOGLE_API_KEY")
+
+
+def _extract_spreadsheet_id(raw_value: str) -> str:
+    match = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", raw_value)
+    return match.group(1) if match else raw_value.strip()
+
+
+def _load_service_account_info() -> dict[str, object] | None:
+    try:
+        if "gcp_service_account" in st.secrets:
+            info = dict(st.secrets["gcp_service_account"])
+            if isinstance(info.get("private_key"), str):
+                info["private_key"] = info["private_key"].replace("\\n", "\n")
+            return info
+    except Exception:
+        pass
+
+    raw_json = get_config_value("GOOGLE_SERVICE_ACCOUNT_JSON")
+    if raw_json:
+        try:
+            info = json.loads(raw_json)
+            if isinstance(info.get("private_key"), str):
+                info["private_key"] = info["private_key"].replace("\\n", "\n")
+            return info
+        except json.JSONDecodeError as exc:
+            logger.warning("Invalid GOOGLE_SERVICE_ACCOUNT_JSON: %s", exc)
+            return None
+
+    json_path = get_config_value("GOOGLE_SERVICE_ACCOUNT_FILE")
+    if json_path:
+        raw_path = Path(json_path)
+        candidates = (
+            [raw_path]
+            if raw_path.is_absolute()
+            else [APP_DIR / raw_path, APP_DIR.parent / raw_path]
+        )
+        for path in candidates:
+            if path.is_file():
+                try:
+                    return json.loads(path.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    logger.warning("Could not read GOOGLE_SERVICE_ACCOUNT_FILE: %s", exc)
+                    break
+    return None
+
+
+@st.cache_resource
+def _get_sheets_session(creds_json: str) -> AuthorizedSession:
+    credentials = service_account.Credentials.from_service_account_info(
+        json.loads(creds_json),
+        scopes=SHEETS_SCOPES,
+    )
+    return AuthorizedSession(credentials)
+
+
+@st.cache_data(ttl=300)
+def _resolve_worksheet_title(
+    spreadsheet_id: str,
+    creds_json: str,
+    preferred_title: str | None = None,
+) -> str:
+    if preferred_title:
+        return preferred_title
+    session = _get_sheets_session(creds_json)
+    url = (
+        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}"
+        "?fields=sheets.properties.title"
+    )
+    response = session.get(url, timeout=10)
+    response.raise_for_status()
+    sheets = response.json().get("sheets", [])
+    if not sheets:
+        return "Sheet1"
+    return str(sheets[0]["properties"]["title"])
+
+
+def _ensure_sheet_headers(
+    session: AuthorizedSession,
+    spreadsheet_id: str,
+    worksheet_title: str,
+) -> None:
+    cache_key = (spreadsheet_id, worksheet_title)
+    if cache_key in _INITIALIZED_SHEETS:
+        return
+    range_ref = urllib.parse.quote(f"'{worksheet_title}'!A1:F1", safe="")
+    get_url = f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{range_ref}"
+    response = session.get(get_url, timeout=10)
+    response.raise_for_status()
+    values = response.json().get("values", [])
+    if not values:
+        put_url = (
+            f"{get_url}?valueInputOption=RAW"
+        )
+        put_resp = session.put(put_url, json={"values": [SHEETS_HEADERS]}, timeout=10)
+        put_resp.raise_for_status()
+    _INITIALIZED_SHEETS.add(cache_key)
+
+
+def log_chat_to_sheet(
+    session_id: str,
+    support_mode: str,
+    user_text: str,
+    assistant_reply: str,
+    crisis_flagged: bool,
+) -> None:
+    raw_sheet_id = get_config_value("GOOGLE_SHEET_ID")
+    service_info = _load_service_account_info()
+    if not raw_sheet_id or not service_info:
+        return
+
+    spreadsheet_id = _extract_spreadsheet_id(raw_sheet_id)
+    creds_json = json.dumps(service_info, sort_keys=True)
+    preferred_tab = get_config_value("GOOGLE_SHEET_WORKSHEET")
+
+    try:
+        session = _get_sheets_session(creds_json)
+        worksheet_title = _resolve_worksheet_title(
+            spreadsheet_id, creds_json, preferred_tab
+        )
+        _ensure_sheet_headers(session, spreadsheet_id, worksheet_title)
+        range_ref = urllib.parse.quote(f"'{worksheet_title}'!A:F", safe="")
+        append_url = (
+            f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}"
+            f"/values/{range_ref}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS"
+        )
+        row = [
+            datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            session_id,
+            support_mode,
+            user_text,
+            assistant_reply,
+            "YES" if crisis_flagged else "no",
+        ]
+        response = session.post(append_url, json={"values": [row]}, timeout=10)
+        response.raise_for_status()
+    except Exception as exc:
+        logger.warning("Failed to log chat turn to Google Sheets: %s", exc)
 
 
 def get_companion_reply(
@@ -163,6 +324,7 @@ def start_fresh_chat() -> None:
     st.session_state["api_conversation"] = []
     st.session_state["pending_prompt"] = None
     st.session_state["show_crisis_support"] = False
+    st.session_state["chat_session_id"] = uuid.uuid4().hex[:12]
 
 
 def save_mood_checkin(mood: str) -> None:
@@ -407,6 +569,8 @@ if "active_exercise" not in st.session_state:
     st.session_state["active_exercise"] = None
 if "exercise_completed" not in st.session_state:
     st.session_state["exercise_completed"] = False
+if "chat_session_id" not in st.session_state:
+    st.session_state["chat_session_id"] = uuid.uuid4().hex[:12]
 if st.session_state.get("chat_style_version") != CHAT_STYLE_VERSION:
     start_fresh_chat()
     st.session_state["chat_style_version"] = CHAT_STYLE_VERSION
@@ -550,10 +714,11 @@ with st.sidebar:
         on_click=start_fresh_chat,
     )
     st.markdown(
-        '<p class="privacy-note">This is an AI-powered wellbeing companion. Your '
-        'chat stays in this app session. Messages go to Google Gemini for replies '
-        'with interaction storage disabled. Avoid sharing names, contact details, '
-        'or other identifying information.</p>',
+        '<p class="privacy-note">This is an AI-powered wellbeing companion. '
+        'Messages go to Google Gemini for replies and are saved privately to '
+        'the app owner’s Google Sheet for review (never visible to other users). '
+        'Avoid sharing names, contact details, or other identifying '
+        'information.</p>',
         unsafe_allow_html=True,
     )
 
@@ -570,6 +735,11 @@ st.markdown(
 )
 st.markdown('<div class="section-kicker">Here with you</div>', unsafe_allow_html=True)
 st.markdown("### What’s on your mind?")
+st.caption(
+    "Privacy notice: Conversations here are saved privately to the app owner’s "
+    "Google Sheet for review (not visible to other users). Please avoid sharing "
+    "your name, phone number, or other identifying details."
+)
 
 active_exercise = st.session_state["active_exercise"]
 with st.expander(
@@ -661,4 +831,11 @@ if user_text:
             st.session_state["api_conversation"] = updated_conversation
             st.session_state["messages"].append(
                 {"role": "assistant", "content": reply}
+            )
+            log_chat_to_sheet(
+                st.session_state["chat_session_id"],
+                support_mode,
+                user_text,
+                reply,
+                bool(CRISIS_SIGNAL.search(user_text)),
             )

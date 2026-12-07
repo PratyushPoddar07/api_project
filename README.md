@@ -40,11 +40,16 @@ Deploy for free at [share.streamlit.io](https://share.streamlit.io/) directly fr
    - **Repository:** `PratyushPoddar07/api_project`
    - **Branch:** `main`
    - **Main file path:** `app.py`
-4. Open **Advanced settings…** → **Secrets** and add:
+4. Open **Advanced settings…** → **Secrets** and add (see `.streamlit/secrets.toml.example`):
    ```toml
    GEMINI_API_KEY = "your_gemini_api_key_here"
    ```
-5. Click **Deploy**.
+5. *(Optional — Private Google Sheet logging for Wellness Chat)*:
+   - Create a **private** Google Sheet (keep access **Restricted** to only your Google account).
+   - Enable the **Google Sheets API** in [Google Cloud Console](https://console.cloud.google.com/), create a **Service Account**, and download its JSON key.
+   - Share your private Google Sheet **only** with the Service Account's `client_email` (as **Editor**).
+   - Add `GOOGLE_SHEET_ID` and the `[gcp_service_account]` fields from the JSON key into Streamlit **Secrets** (see `.streamlit/secrets.toml.example`).
+6. Click **Deploy**.
 
 ### Option B: Deploy Each App Separately (2 Live URLs from This Same Repo)
 Follow the same steps twice, using:

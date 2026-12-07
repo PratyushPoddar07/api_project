@@ -1,5 +1,6 @@
 .env
 .streamlit/secrets.toml
+*service*account*.json
 .ipynb_checkpoints/
 __pycache__/
 *.py[cod]
